@@ -542,7 +542,7 @@ def _not_found_reason(refs, rng, bynote):
     searched = [n for n in sorted(refs) if bynote.get(n)]
     parts = []
     if searched: parts.append('동일 금액 미발견')
-    if no_amt:  parts.append(f'주석 {names(no_amt)}: 대사할 수 있는 표 금액 없음')
+    if no_amt:  parts.append(f'주석 {names(no_amt)}: 대사할 수 있는 표 금액 없음(단위 환산 불가·소액 제외 포함)')
     if no_head: parts.append(f'주석 {names(no_head)}: 제목을 찾지 못해 검색하지 못함')
     return '; '.join(parts) + '; 미검증'
 

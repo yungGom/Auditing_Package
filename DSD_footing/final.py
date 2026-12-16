@@ -140,8 +140,13 @@ def load_tables(pdf):
     → (페이지별 표 목록, {(page,table): 조각}, 사슬 목록). 조각의 off는 사슬 전체 격자에서
     그 조각이 시작하는 행이다. 판정은 사슬이 끝까지 모인 뒤 한 번만 한다 — 쪽마다 따로
     판정하면 ① 앞쪽 행이 두 번 집계되고 ② 세 쪽 이상 이어진 표는 첫 쪽 금액이 빠져
-    맞는 합계가 차이로 나온다."""
+    맞는 합계가 차이로 나온다.
+    열수만 같은 남의 표를 잇지 않도록, 주석이 바뀌거나 단위가 달라지면 사슬을 끊는다.
+
+    idoff는 마크 id의 행 번호에만 쓰는 시작 행이다(열수가 같은 직전 조각의 행 수).
+    저장된 회계사 판단이 id로 되붙으므로 사슬 길이와 무관하게 종전 값을 유지한다."""
     tobjs_by={}; seg={}; chains=[]; prev=None
+    starts=refmap.note_starts(pdf)
     for pi,page in enumerate(pdf.pages,1):
         tobjs=page.find_tables(); tobjs_by[pi]=tobjs
         if not tobjs: prev=None; continue
@@ -149,12 +154,17 @@ def load_tables(pdf):
         words=page.extract_words()
         for ti,t in enumerate(tobjs,1):
             data=t.extract() or []
-            why=None; ch=None
+            why=None; ch=None; idoff=0
+            here=(refmap.note_at(starts,pi,t.bbox[1]), TUNIT.get((pi,ti)))
             if ti==1 and prev is not None and data:
                 try:
                     _,_,_,h0,nc0,_,_=grid_info(data)
                     if h0==0 and nc0==prev["ncol"]:
-                        if st and prev["chain"]["st"] and st!=prev["chain"]["st"]:
+                        idoff=prev["n"]
+                        if here[0]!=prev["here"][0]: pass                # 주석 제목이 사이에 있다 — 분할 의심도 아니다
+                        elif here[1] and prev["here"][1] and norm(here[1])!=norm(prev["here"][1]):
+                            why="단위 다름"
+                        elif st and prev["chain"]["st"] and st!=prev["chain"]["st"]:
                             why="재무제표 유형 다름"
                         else: ch=prev["chain"]
                     elif h0!=0: why=f"헤더 반복(h0={h0})"
@@ -172,41 +182,49 @@ def load_tables(pdf):
                          and bb[1]-1 <= w["top"] and w["bottom"] <= bb[3]+1]
                     xw = min(ws_) if ws_ else None
                 x0s.append(xw)
-            s=dict(page=pi,table=ti,off=len(ch["data"]),n=len(data),chain=ch,
+            s=dict(page=pi,table=ti,off=len(ch["data"]),n=len(data),idoff=idoff,here=here,chain=ch,
                    why=(why if why and len(data)>=2 and prev["open"] else None),
                    prev=(prev["page"] if why else None),results=[],untested=None,untested_rows=[])
             ch["data"]+=data; ch["x0s"]+=x0s; ch["segs"].append(s); ch["st"]=ch["st"] or st
             seg[(pi,ti)]=s
         try:
             _last=tobjs[-1].extract()
-            prev=dict(chain=seg[(pi,len(tobjs))]["chain"],ncol=grid_info(_last)[4],
+            _ls=seg[(pi,len(tobjs))]
+            prev=dict(chain=_ls["chain"],n=_ls["n"],here=_ls["here"],ncol=grid_info(_last)[4],
                       open=ends_open(_last),page=pi)
         except Exception: prev=None
     return tobjs_by, seg, chains
 
 def check_chain(ch):
-    """사슬 하나를 판정해 결과를 실제 행이 있는 지면 조각에 나눠 담는다."""
-    data=ch["data"]
-    if len(data)<2 and len(ch["segs"])==1:
-        rs=[]
-    else:
+    """사슬을 판정해 결과를 실제 행이 있는 지면 조각에 나눠 담는다.
+
+    A1·A2는 조각마다 '사슬의 처음부터 그 조각까지'로 판정하고 그 조각의 행만 채택한다.
+    사슬 전체를 한 번에 판정하면 뒤쪽 지면의 제외 문구·외화 병기·열린 구간이 이미 끝난
+    앞쪽 판정을 바꾼다(틀린 OK·거짓 DIFF·DIFF 소실 재현 — test_reliability.ChainIsolation).
+    A3·A5는 구성 항목이 다음 쪽에 있으므로 사슬 전체로 판정한다."""
+    rs=[]
+    for k,s in enumerate(ch["segs"]):
+        if not s["n"]: continue
+        end=s["off"]+s["n"]
+        if end<2: continue
         sub=[]
-        rs = check_table(data, x0s=ch["x0s"], sublog=sub,
-                         ctx=(ch["segs"][-1]["page"],ch["segs"][-1]["table"]),
-                         excl_a2=any(mixed_currency(TUNIT.get((s["page"],s["table"])))
-                                     for s in ch["segs"]))          # A1·A2 (+구형 A3 제거됨)
-        rs = [r for r in rs if r["kind"] in ("A1","A2")]
+        got=check_table(ch["data"][:end], x0s=ch["x0s"][:end], sublog=sub,
+                        ctx=(s["page"],s["table"]),
+                        excl_a2=any(mixed_currency(TUNIT.get((q["page"],q["table"])))
+                                    for q in ch["segs"][:k+1]))      # A1·A2 (+구형 A3 제거됨)
+        rs+=[r for r in got if r["kind"] in ("A1","A2") and s["off"]<=r["row"]<end]
+        for e in sub:
+            if s["off"]<=e["row"]<end:
+                e["row"]-=s["off"]; SUBLOG.append(e)
+    data=ch["data"]
+    if len(data)>=2:
         if "A3" in APPLY.get(ch["st"], ()): rs += foot_hier(data)
         if "A5" in APPLY.get(ch["st"], ()): rs += foot_a5(data)
-        for e in sub:
-            s=seg_of(ch,e["row"]); e["ctx"]=(s["page"],s["table"]); e["row"]-=s["off"]
-        SUBLOG.extend(sub)
     for r in rs: seg_of(ch,r.get("row"))["results"].append(r)
-    try: why, missed = core.untested(data, rs) if data else (None, [])
-    except Exception: why, missed = ("표 구조를 읽지 못함", [])
-    for s in ch["segs"]: s["untested"]=why
-    if why is None:
-        for i,lab,w in missed: seg_of(ch,i)["untested_rows"].append((i,lab,w))
+    for s in ch["segs"]:
+        if not s["n"]: continue
+        try: s["untested"], s["untested_rows"] = core.untested(data, s["results"], s["off"], s["off"]+s["n"])
+        except Exception: s["untested"] = "표 구조를 읽지 못함"
 
 def seg_of(ch, row):
     """사슬 기준 행 번호 → 그 행이 인쇄된 조각. 행을 모르면 마지막 조각."""
@@ -366,6 +384,7 @@ with pdfplumber.open(PDF) as pdf:
                     x0,t0,x1,b0=bbox
                     _kind = {"OK":"tick","ROUND":"tick","DIFF":"cross"}.get(v, "question")
                     _text = f"{r['calc']-r['disp']:+,.0f}" if v == "DIFF" else None
+                    _idrow = r["row"]-off+_seg["idoff"]
                     _col_for_id = r.get("col")
                     if _col_for_id is None:
                         _a2key = (pi, ti, r.get("row"))
@@ -430,10 +449,10 @@ with pdfplumber.open(PDF) as pdf:
                         _ops.append(dict(label=_olab, value=_otxt, sign=_sg,
                                          bbox=(marksio.bbox4(marksio.box4(*_ob)) if _ob else None)))
                     MARKS.append(dict(
-                        id=marksio.mid(_kind, r["kind"], pi, table=ti, row=r.get("row"), col=_col_for_id),
+                        id=marksio.mid(_kind, r["kind"], pi, table=ti, row=_idrow, col=_col_for_id),
                         seq=SEQ, page=pi, kind=_kind,
                         box=marksio.box4(x0,t0,x1,b0), text=_text,
-                        source=dict(check=r["kind"], table=ti, row=r.get("row"), col=r.get("col"),
+                        source=dict(check=r["kind"], table=ti, row=_idrow, col=r.get("col"),
                                    label=r.get("label")),
                         verdict=v,
                         evidence=dict(disp=r["disp"], calc=r["calc"], diff=_delta, n=r["n"],
@@ -476,17 +495,17 @@ with pdfplumber.open(PDF) as pdf:
             # 산술검사를 하지 않은 자리를 지면에 남긴다. 검토 항목(marks)이 아니라 그리기
             # 표시다 — 합계가 없는 정상 표가 대부분이라 판단 대상으로 세면 목록이 묻힌다.
             _un=[]
-            if _seg["untested"]: _un.append((None, "표", _seg["untested"], t.bbox, "? not footed"))
-            for _r,_lab,_w in _seg["untested_rows"]:
-                _ub=cellbox(_r, None)
-                if _ub: _un.append((_r, _lab, _w, _ub, None))
-            for _r,_lab,_w,_ub,_txt in _un:
+            if _seg["untested"]: _un.append((None, None, "표", _seg["untested"], t.bbox, "? not footed"))
+            for _r,_c,_lab,_w in _seg["untested_rows"]:
+                _ub=cellbox(_r, _c)
+                if _ub: _un.append((_r, _c, _lab, _w, _ub, None))
+            for _r,_c,_lab,_w,_ub,_txt in _un:
                 UNCHECKED.append([pi,ti,"표" if _r is None else "합계행",
                                   _lab if _r is not None else (TABLE_LABEL.get((pi,ti)) or "표 이름 미확인"),
                                   TUNIT.get((pi,ti)) or "미표기",_w])
-                MARKS.append(dict(id=marksio.mid("untested","A",pi,table=ti,row=_r), seq=SEQ, page=pi,
+                MARKS.append(dict(id=marksio.mid("untested","A",pi,table=ti,row=_r,col=_c), seq=SEQ, page=pi,
                     kind="untested", box=marksio.box4(*_ub), text=_txt,
-                    source=dict(check="A", table=ti, row=_r, col=None, label=_lab), verdict=None,
+                    source=dict(check="A", table=ti, row=_r, col=_c, label=_lab), verdict=None,
                     evidence=dict(reason=_w), origin="tool", status="pending", note=None)); SEQ+=1
         PAGE_SEQ[pi]=SEQ                 # L2 마크를 이 페이지 뒤에 이어 붙일 때 쓴다
     _NPAGES = pi
