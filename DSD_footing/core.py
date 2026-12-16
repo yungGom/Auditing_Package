@@ -136,6 +136,37 @@ def note_parse_skip(where, page, exc, table=None):
     PARSE_SKIPS.append(dict(where=where, page=page, table=table,
                             exc=type(exc).__name__, msg=str(exc)[:120]))
 
+AMT_IN_TEXT = re.compile(r"\d{1,3}(?:,\d{3})+")
+
+def untested(tb, results):
+    """산술검사 대상 금액이 있는데 판정이 하나도 나오지 않은 자리를 찾는다 (판정 무영향).
+
+    → (표 전체 미검사 사유 | None, [(행, 라벨, 사유)] 판정이 없는 합계행)
+    합계 행·열이 없는 표는 검사할 식이 없는 정상 사례가 대부분이지만, 표시가 없으면
+    '검사해서 맞았다'로 읽힌다 — 침묵 탈락 금지."""
+    G, K, V, hdr, ncol, nrow, numcols = grid_info(tb)
+    skip = {j for j in range(ncol)
+            if is_note_col(G, K, V, hdr, nrow, j) or is_ratio_col(G, hdr, j)}
+    def amount(i, j):
+        if j in skip: return False
+        if K[i][j] == "NUM":
+            return "," in G[i][j] or (abs(V[i][j]) >= 1000 and not 1900 <= V[i][j] <= 2100)
+        return K[i][j] == "TEXT" and bool(AMT_IN_TEXT.search(G[i][j]))
+    rows = [i for i in range(nrow) if any(amount(i, j) for j in range(ncol))]
+    if not rows: return None, []
+    done = {r.get("row") for r in results}
+    total_rows = []
+    for i in range(hdr, nrow):
+        lab = next((G[i][j] for j in range(ncol) if G[i][j]), "")
+        if is_total_label(lab): total_rows.append((i, lab))
+    missed = [(i, lab, "합계 행이지만 구성 금액을 확정하지 못함")
+              for i, lab in total_rows if i in rows and i not in done]
+    if results: return None, missed
+    has_total = bool(total_rows) or any(
+        is_total_label(G[i][j]) for i in range(hdr) for j in range(ncol))
+    return ("합계가 있으나 구성 금액을 확정하지 못함" if has_total
+            else "합계 행·열이 없어 산술검사 식이 없음"), missed
+
 def absorb_subtotal(vals):
     """성분 값 배열에서 '앞 연속 구간의 합 = 그 다음 성분'인 중간 소계의 위치를 찾는다.
 

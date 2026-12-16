@@ -120,11 +120,15 @@ def drawables(doc):
     return list(doc.get("marks", [])) + list(doc.get("annotations", []))
 
 
-def save(path, source_pdf, marks, page_notes, run_meta, npages, document=None):
-    doc = build(source_pdf, marks, page_notes, run_meta, npages, document)
+def write(path, doc):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False, indent=2)
         f.write("\n")
+
+
+def save(path, source_pdf, marks, page_notes, run_meta, npages, document=None):
+    doc = build(source_pdf, marks, page_notes, run_meta, npages, document)
+    write(path, doc)
     return doc
 
 
