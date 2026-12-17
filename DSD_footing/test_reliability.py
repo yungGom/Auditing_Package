@@ -19,6 +19,7 @@ from reportlab.pdfgen import canvas
 import core
 import pdf_output
 import refmap
+import statements
 
 ROOT = Path(__file__).resolve().parent
 pdfmetrics.registerFont(TTFont('ReliabilitySynthetic', r'C:\Windows\Fonts\malgun.ttf'))
@@ -278,6 +279,18 @@ class ChainIsolation(unittest.TestCase):
 
 
 class UntestedReasons(unittest.TestCase):
+    def test_last_row_is_not_described_as_cut_by_a_page_break(self):
+        table = [['과목', '당기', '전기'], ['I. 유동부채', '300', '400'], ['매입채무', '100', '150'],
+                 ['미지급금', '200', '250'], ['II. 자본', '700', '800'], ['자본금', '300', '350'],
+                 ['1. 이익잉여금', '400', '450']]
+        found = [r for r in statements.foot_hier(table) if r['period'] == 0]
+        reasons = {r['label']: (r['n'], r['reason']) for r in found}
+        self.assertEqual((2, None), reasons['I. 유동부채'])
+        self.assertEqual((0, 'A3_LAST_ROW'), reasons['1. 이익잉여금'])
+        self.assertEqual((0, 'A3_SPLIT_INCOMPLETE'), reasons['II. 자본'])
+        for code in ('A3_LAST_ROW', 'A3_SPLIT_INCOMPLETE'):
+            self.assertNotIn('페이지 분할', core.SKIP_REASON_TEXT[code])
+
     def test_footnoted_total_is_not_called_missing(self):
         for label in ('계(*)', '합 계(*2)', '합계(주1)', '영업수익(소계)'):
             with self.subTest(label=label):
