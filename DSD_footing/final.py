@@ -134,6 +134,10 @@ def ends_open(tb):
     except Exception:
         return False
 
+def unit_names(text):
+    """단위 원문 → 이름 집합. '천 원'과 '천원', '천원, %'와 '천원'은 같은 단위로 본다."""
+    return {u for u in re.split(r"[,/·및]", re.sub(r"\s", "", text or "")) if u}
+
 def load_tables(pdf):
     """전 페이지 표를 한 번에 읽고, 페이지를 넘어 이어지는 표를 사슬로 묶는다.
 
@@ -152,17 +156,22 @@ def load_tables(pdf):
         if not tobjs: prev=None; continue
         st=stmt_type(page.extract_text() or "")
         words=page.extract_words()
+        units=sorted((ln["top"], m.group(1)) for ln in page.extract_text_lines()
+                     for m in core.UNIT.finditer(ln["text"]))
         for ti,t in enumerate(tobjs,1):
             data=t.extract() or []
             why=None; ch=None; idoff=0
-            here=(refmap.note_at(starts,pi,t.bbox[1]), TUNIT.get((pi,ti)))
+            here=refmap.note_at(starts,pi,t.bbox[1])
+            # 이 지면의 표 위에 실제로 인쇄된 단위만 본다. 승계된 단위는 앞쪽 표의 머리글이나
+            # 표 아래 줄에서 온 것일 수 있어, 그것으로 끊으면 이어진 표의 합계가 거짓 차이가 된다.
+            printed=unit_names(next((u for top,u in reversed(units) if top<t.bbox[1]), None))
             if ti==1 and prev is not None and data:
                 try:
                     _,_,_,h0,nc0,_,_=grid_info(data)
                     if h0==0 and nc0==prev["ncol"]:
                         idoff=prev["n"]
-                        if here[0]!=prev["here"][0]: pass                # 주석 제목이 사이에 있다 — 분할 의심도 아니다
-                        elif here[1] and prev["here"][1] and norm(here[1])!=norm(prev["here"][1]):
+                        if here!=prev["here"]: pass                # 주석 제목이 사이에 있다 — 분할 의심도 아니다
+                        elif printed and prev["units"] and not printed & prev["units"]:
                             why="단위 다름"
                         elif st and prev["chain"]["st"] and st!=prev["chain"]["st"]:
                             why="재무제표 유형 다름"
@@ -190,7 +199,9 @@ def load_tables(pdf):
         try:
             _last=tobjs[-1].extract()
             _ls=seg[(pi,len(tobjs))]
-            prev=dict(chain=_ls["chain"],n=_ls["n"],here=_ls["here"],ncol=grid_info(_last)[4],
+            prev=dict(chain=_ls["chain"],n=_ls["n"],here=_ls["here"],
+                      units=unit_names(TUNIT.get((pi,len(tobjs)))) | {n for _,u in units for n in unit_names(u)},
+                      ncol=grid_info(_last)[4],
                       open=ends_open(_last),page=pi)
         except Exception: prev=None
     return tobjs_by, seg, chains

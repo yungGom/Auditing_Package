@@ -78,7 +78,7 @@ def note_starts(pdf):
         heads = []
         for ln in page.extract_text_lines():
             t = ln["text"].strip()
-            if AMT.search(t): continue
+            if AMT.search(t) or t.endswith("다."): continue      # 문장은 제목이 아니다(번호 붙은 각주)
             m = NOTE_HEAD.match(t)
             if m and int(m.group(1)) not in starts: heads.append((int(m.group(1)), ln))
         if not heads: continue

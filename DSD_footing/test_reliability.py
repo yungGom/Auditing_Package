@@ -237,6 +237,24 @@ class ChainIsolation(unittest.TestCase):
                 self.assertEqual([('OK', 3500, 3500)], self.verdicts(marks, 2))
                 self.assertEqual([1], self.untested(marks))
 
+    def test_real_continuation_is_not_cut(self):
+        first = ([['항목', '금액'], ['가', '10,000'], ['나', '21,000']], self.W)
+        inside = ([['항목(단위: 천원)', '금액'], ['가', '10,000'], ['나', '21,000']], self.W)
+        second = ([['다', '35,000'], ['라', '4,000'], ['합계', '70,000']], self.W)
+        head = ['합성 자료', FILLER, FILLER]
+        earlier = ([['항목', '금액'], ['갑', '1,100'], ['을', '2,300']], self.W)
+        for name, pages in {
+            'respelled unit': [head + ['(단위: 천원)', first], ['(단위: 천 원)', second]],
+            'added percent': [head + ['(단위: 천원)', first], ['(단위: 천원, %)', second]],
+            'unit in heading cell': [head + ['(단위: 원)', earlier, inside], [second]],
+            'unit in heading cell, reprinted': [head + ['(단위: 원)', earlier, inside], ['(단위: 천원)', second]],
+            'unit below the table': [head + ['(단위: 원)', first, '아래 표의 (단위: 천원)'], [second]],
+            'numbered footnote': [head + ['(단위: 원)', first, '3. 부가가치세를 제외한 금액입니다.'], [second]],
+            'repeated heading': [head + ['1. 가항목', '(단위: 원)', first], ['1. 가항목, 계속', '(단위: 원)', second]],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual([('OK', 70000, 70000)], self.verdicts(self.marks(pages), 2))
+
     def test_statement_rules_do_not_reach_a_note_table(self):
         statement = ([['과목', '당기'], ['1. 유동자산', '30,000'], ['가. 현금', '10,000'],
                       ['나. 재고', '20,000'], ['자산총계', '30,000']], self.W)
