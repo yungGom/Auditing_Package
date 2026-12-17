@@ -197,15 +197,75 @@ def _write_claimed(source, overlays, output):
     _publish_pdf(writer, output, len(reader.pages), verify_source)
 
 
-def write_tickmark_pdf(source, overlays, output):
+def _temp_beside(path, kind):
+    descriptor, name = tempfile.mkstemp(prefix='.dsd-', suffix=f'.{kind}{path.suffix}', dir=path.parent)
+    identity = _identity(os.fstat(descriptor))
+    os.close(descriptor)
+    return Path(name), identity
+
+
+@contextmanager
+def _published_companions(companions):
+    """Replace companion files, restoring every previous one if the body fails.
+
+    Every file is staged and backed up before the first replacement, so a file
+    locked by Excel stops the run while the old set is still complete.
+    """
+    items = [(Path(os.fsdecode(os.fspath(path))).absolute(), save) for path, save in companions]
+    owned = []       # (temporary path, identity) — removed at the end
+    prepared = []    # (target, stage, backup or None)
+    replaced = []
+    keep = set()
+    try:
+        for target, save in items:
+            if target.is_symlink():
+                raise ValueError(f'출력 경로가 심볼릭 링크여서 저장하지 않았습니다: {target}')
+            stage, identity = _temp_beside(target, 'new')
+            owned.append((stage, identity))
+            save(str(stage))
+            owned[-1] = (stage, _identity(os.stat(stage)))
+            backup = None
+            if target.exists():
+                backup, identity = _temp_beside(target, 'old')
+                owned.append((backup, identity))
+                backup.write_bytes(target.read_bytes())
+            prepared.append((target, stage, backup))
+        for target, stage, backup in prepared:
+            os.replace(stage, target)
+            replaced.append((target, backup))
+        yield
+    except BaseException as error:
+        for target, backup in reversed(replaced):
+            try:
+                if backup is None:
+                    os.unlink(target)
+                else:
+                    os.replace(backup, target)
+            except OSError as problem:
+                keep.add(backup)
+                _cleanup_problem(f'이전 결과를 되돌리지 못했습니다: {target} / 보관본: {backup} ({problem})', error)
+        raise
+    finally:
+        error = sys.exc_info()[1]
+        for path, identity in owned:
+            if path not in keep:
+                _cleanup_owned(path, identity, error)
+
+
+def write_tickmark_pdf(source, overlays, output, companions=()):
     """Publish one complete PDF; fail closed on aliases and concurrent saves.
 
     A foreign/stale claim is never removed automatically. A killed process may
-    leave owned staging/claim files for explicit inspection. This guarantees a
-    single PDF's failure preservation, not a PDF/XLSX transaction or GUI state.
+    leave owned staging/claim files for explicit inspection.
+
+    companions is [(path, save(path))]: files from the same analysis (exception
+    index, marks). If any of them or the PDF cannot be saved, the previous set
+    is restored, so the files on disk never describe different runs. A process
+    killed between the replacements is the one case this cannot cover.
     """
     output = Path(os.fsdecode(os.fspath(output))).absolute()
     if output.is_symlink():
         raise ValueError('출력 경로가 심볼릭 링크여서 PDF를 저장하지 않았습니다.')
     with _claim_output(output):
-        _write_claimed(source, overlays, output)
+        with _published_companions(companions):
+            _write_claimed(source, overlays, output)

@@ -67,20 +67,42 @@ def table_units(pdf):
         if ms: carry = ms[-1][1]
     return units
 
-def note_ranges(pdf):
-    """주석번호 → 페이지 구간"""
+def note_starts(pdf):
+    """주석 제목의 위치 [(페이지, top, 주석번호)] — 문서에 나온 순서대로.
+
+    한 페이지에서 두 주석이 시작하는 조판이 흔해서(조선내화 연차 12곳) 페이지만으로는
+    구간을 나눌 수 없다 — 앞 주석이 빈 구간이 되어 검색 없이 '미성립'으로 나갔다.
+    표 안의 행('2. 후속적으로 당기손익으로…')은 주석 제목이 아니므로 제외한다."""
     starts = {}
     for pi, page in enumerate(pdf.pages, 1):
-        for ln in (page.extract_text() or "").split("\n"):
-            t = ln.strip()
-            if AMT.search(t): continue
+        heads = []
+        for ln in page.extract_text_lines():
+            t = ln["text"].strip()
+            if AMT.search(t) or t.endswith("다."): continue      # 문장은 제목이 아니다(번호 붙은 각주)
             m = NOTE_HEAD.match(t)
-            if m: starts.setdefault(int(m.group(1)), pi)
-    seq = sorted(starts.items(), key=lambda x: x[1])
+            if m and int(m.group(1)) not in starts: heads.append((int(m.group(1)), ln))
+        if not heads: continue
+        boxes = [tb.bbox for tb in page.find_tables()]
+        for n, ln in heads:
+            mid = (ln["top"] + ln["bottom"]) / 2
+            if any(b[0] <= ln["x0"] <= b[2] and b[1] <= mid <= b[3] for b in boxes): continue
+            starts.setdefault(n, (pi, ln["top"]))
+    return sorted((p, top, n) for n, (p, top) in starts.items())
+
+def note_at(starts, page, top):
+    """(페이지, top)에 있는 표가 속한 주석번호 — 바로 앞에서 시작한 주석. 없으면 None."""
+    hit = None
+    for p, t, n in starts:
+        if (p, t) > (page, top): break
+        hit = n
+    return hit
+
+def note_ranges(starts, npages):
+    """주석번호 → (시작 페이지, 끝 페이지). 경계 페이지는 앞뒤 주석이 함께 가질 수 있으므로
+    표의 귀속은 이 구간이 아니라 note_at(좌표)으로 정한다."""
     rng = {}
-    for i, (n, p) in enumerate(seq):
-        end = (seq[i+1][1] - 1) if i+1 < len(seq) else len(pdf.pages)
-        rng[n] = (p, end)
+    for i, (p, _t, n) in enumerate(starts):
+        rng[n] = (p, starts[i+1][0] if i+1 < len(starts) else npages)
     return rng
 
 PERIOD_SIDE = re.compile(r"(?<![가-힣])(당|전)\s*(반기|분기|기|회계연도)(?:\s*(말|초))?(?!손익|순이익|순손실|이익|비용|수익)|\(\s*(당|전)\s*\)\s*기?")
@@ -473,17 +495,17 @@ def collect_main(pdf, units, min_won, contexts=None):
                     out.append(rec)
     return out, excl
 
-def collect_notes(pdf, rng, units, min_won, contexts=None):
+def collect_notes(pdf, starts, units, min_won, contexts=None):
     """주석 내 금액 → ([dict(notes,page,table,row,col,val,mult,label)], 단위제외 표 수)"""
-    inv = {}
-    for n,(a,b) in rng.items():
-        for p in range(a, b+1): inv.setdefault(p, set()).add(n)
     out = []; excl_tabs = set()
+    if not starts: return out, excl_tabs
     for pi, page in enumerate(pdf.pages, 1):
-        ns = inv.get(pi)
-        if not ns: continue
+        if pi < starts[0][0]: continue
         if stmt_type(page.extract_text() or ""): continue      # 본표 페이지 제외
         for ti, tb in enumerate(page.find_tables(), 1):
+            owner = note_at(starts, pi, tb.bbox[1])
+            if owner is None: continue
+            ns = {owner}
             data = tb.extract()
             # 파싱 실패 = 이 주석 표가 레퍼 대사 상대 후보에서 빠진다. 세기만 한다.
             try: G,K,V,hdr,ncol,nrow,numcols = grid_info(data)
@@ -511,13 +533,27 @@ def _pair_tol(ma, mb):
     예: 본표 원 vs 주석 천원 → ±1,000원."""
     return 0.0 if ma == mb else float(max(ma, mb))
 
+def _not_found_reason(refs, rng, bynote):
+    """'찾아봤는데 없다'와 '찾아볼 금액이 없었다'를 구분한다 — 뒤를 앞처럼 적으면
+    검색하지 않은 주석을 검색한 것으로 읽게 된다."""
+    def names(ns): return ", ".join(str(n) for n in ns)
+    no_head = [n for n in sorted(refs) if n not in rng]
+    no_amt  = [n for n in sorted(refs) if n in rng and not bynote.get(n)]
+    searched = [n for n in sorted(refs) if bynote.get(n)]
+    parts = []
+    if searched: parts.append('동일 금액 미발견')
+    if no_amt:  parts.append(f'주석 {names(no_amt)}: 대사할 수 있는 표 금액 없음(단위 환산 불가·소액 제외 포함)')
+    if no_head: parts.append(f'주석 {names(no_head)}: 제목을 찾지 못해 검색하지 못함')
+    return '; '.join(parts) + '; 미검증'
+
 def build(pdf_path, tol=0.0, min_won=MIN_WON):
     with pdfplumber.open(pdf_path) as pdf:
-        rng   = note_ranges(pdf)
+        starts = note_starts(pdf)
+        rng   = note_ranges(starts, len(pdf.pages))
         units = table_units(pdf)
         contexts = period_contexts(pdf, units)
         mains, mexcl = collect_main(pdf, units, min_won, contexts)
-        nts, nexcl   = collect_notes(pdf, rng, units, min_won, contexts)
+        nts, nexcl   = collect_notes(pdf, starts, units, min_won, contexts)
     bynote = collections.defaultdict(list)
     for n in nts:
         for nn in n["notes"]: bynote[nn].append(n)
@@ -549,7 +585,7 @@ def build(pdf_path, tol=0.0, min_won=MIN_WON):
                 m['review_reason'] = '검토 필요: 기간·잔액/거래액·계정/합계 범위 확인'
                 m['review_candidates'] = [dict(page=n['page'],table=n['table'],row=n['row'],col=n['col'],period=n['period'],role=n['role'],source=n.get('period_source'),text=n.get('period_text'),label=n.get('full_label',n['label']),item=n.get('item_identity'),item_source=n.get('item_source'),date_source=n.get('period_anchor_sources'),role_source=n.get('role_source')) for n in equal]
             else:
-                m['review_reason'] = '동일 금액 미발견; 미검증'
+                m['review_reason'] = _not_found_reason(m['refs'], rng, bynote)
             near = [n for n in {id(x): x for ref in m["refs"]
                                 for x in bynote.get(ref, [])}.values()
                     if same_period(m, n) and tol > 0 and abs(n["val"]*n["mult"] - mwon) <= tol]

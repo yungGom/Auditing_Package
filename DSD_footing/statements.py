@@ -158,7 +158,7 @@ def foot_hier(tb):
             res.append(dict(kind="A3", period=p, label=rr[:26], row=rri, col=rcj,
                             disp=dv, calc=sum(a[0] for a in acc),
                             operands=[dict(row=a[1], col=a[2]) for a in acc],
-                            reason=("A3_SPLIT_INCOMPLETE" if force_skip
+                            reason=(("A3_SPLIT_INCOMPLETE" if acc else "A3_LAST_ROW") if force_skip
                                     else (None if len(acc) >= 2 else "A3_TOO_FEW_PARTS")),
                             n=n))
             if stack: stack[-1][4].append((dv, rri, rcj))
@@ -182,7 +182,9 @@ def foot_hier(tb):
             else:
                 stack.append((d, k, raw, vals[p], [], ri, colof.get(p)))
         # 분할 미완결 — 표의 마지막 행이 부모로 판정됐고(다음 행이 없어 부모가 됨)
-        # 자식을 하나도 받지 못했다면 페이지 분할로 잘린 표다. 그 행과 열린 조상
+        # 자식을 하나도 받지 못했다면 페이지 분할로 잘렸거나 거기서 끝난 표다(부채와
+        # 자본총계·기말현금). 이어진 쪽은 이미 합쳐 읽으므로 잘렸다고 단정하지 않고,
+        # 사유를 그 행(A3_LAST_ROW)과 조상(A3_SPLIT_INCOMPLETE)으로 나눈다. 그 행과 열린 조상
         # 전부를 미검증(?)으로 낸다 — 자식 일부만 받은 조상을 합산하면 오탐이 된다
         # (휴맥스 p8 유동부채: 충당부채가 페이지 마지막 행, p9의 구성 항목 누락).
         # 삼성 p10 'I.자본금'은 종전에도 acc<2로 n=0였고 사유만 '분할 미완결'로 정확해진다.

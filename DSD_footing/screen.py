@@ -89,7 +89,7 @@ def screen_one(pdf_path):
     try:
         m = run_pipeline(pdf_path)
         s = scan(pdf_path)
-    except Exception as e:
+    except (Exception, SystemExit) as e:      # final.py는 저장 실패·스캔본을 exit로 알린다
         row["flags"].append(f"CRASH({type(e).__name__})")
         return row
     dens = m["A_total"] / max(s["n_tables"], 1)

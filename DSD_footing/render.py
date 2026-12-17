@@ -95,6 +95,14 @@ def draw_mark(c, m, H, W):
         circle(c, x0, t0, x1, b0, H, RED)
     elif kind == "reftag":
         reftag(c, x1, t0, b0, H, RED, m.get("text") or "", W)
+    elif kind == "untested":
+        # 산술검사를 하지 않은 표(text 있음)·합계행(text 없음). 검토 항목(question)과 달리
+        # 그리기 전용이다 — 합계가 없는 정상 표가 대부분이라 판단 대상으로 세지 않는다.
+        if m.get("text"):
+            reftag(c, x1, t0, b0, H, AMB, m["text"], W)
+        else:
+            c.setFont("Helvetica-Bold", 7.5); c.setFillColor(AMB)
+            c.drawString(x1-1.5, H-b0+2.0, "?")
     elif kind == "flagword":
         flag_word(c, x0, t0, x1, b0, H, RED)
     elif kind == "gapx":
@@ -138,12 +146,14 @@ def render_page(marks_for_page, notes_for_page, W, H, run_meta):
     return buf.getvalue()
 
 
-def render_all(pdf_path, marks_doc, out_path, pages=None, existing_out=None, quiet=False):
+def render_all(pdf_path, marks_doc, out_path, pages=None, existing_out=None, quiet=False,
+               companions=()):
     """marks_doc(marks.json을 로드한 dict) + 원본 PDF → 틱마크 PDF.
 
     pages         : 렌더할 페이지 번호 집합(1-based). None이면 전체(기본 실행 경로).
     existing_out  : pages 지정 시, 그 밖의 페이지는 이 파일의 기존 렌더 결과를 그대로
                     쓴다(부분 렌더 후 기존 출력에 병합). 없으면 원본 페이지(마크 없음).
+    companions    : 전체 렌더 시 PDF와 한 묶음으로 게시할 [(경로, 저장함수)] — pdf_output 참조.
     """
     t0 = time.time()
     by_page = {}
@@ -170,7 +180,7 @@ def render_all(pdf_path, marks_doc, out_path, pages=None, existing_out=None, qui
                                   float(mb.width), float(mb.height), marks_doc["run"])
             if overlay:
                 overlays[i] = overlay
-        write_tickmark_pdf(pdf_path, overlays, out_path)
+        write_tickmark_pdf(pdf_path, overlays, out_path, companions)
         if not quiet:
             print(f"렌더 소요: {time.time()-t0:.3f}s ({len(target_pages)}페이지)")
         return out_path

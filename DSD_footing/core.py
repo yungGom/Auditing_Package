@@ -136,6 +136,53 @@ def note_parse_skip(where, page, exc, table=None):
     PARSE_SKIPS.append(dict(where=where, page=page, table=table,
                             exc=type(exc).__name__, msg=str(exc)[:120]))
 
+AMT_IN_TEXT = re.compile(r"\d{1,3}(?:,\d{3})+")
+
+FOOTNOTED = re.compile(r"\((?:\*\d*|주\s*\d*|\d+)\)|\*\d*$")
+
+def untested(tb, results, lo=0, hi=None):
+    """산술검사 대상 금액이 있는데 판정이 나오지 않은 자리를 찾는다 (판정 무영향).
+
+    → (표 전체 미검사 사유 | None, [(행, 열|None, 라벨, 사유)] 판정이 없는 합계 자리)
+    lo·hi는 여러 쪽에 이어진 격자에서 한 지면에 해당하는 행 범위, results는 그 지면의 판정.
+    합계 행·열이 없는 표는 검사할 식이 없는 정상 사례가 대부분이지만, 표시가 없으면
+    '검사해서 맞았다'로 읽힌다 — 침묵 탈락 금지."""
+    G, K, V, hdr, ncol, nrow, numcols = grid_info(tb)
+    hi = nrow if hi is None else hi
+    if nrow == 1 and "NUM" not in K[0]: return None, []      # 제목 행만 있는 표
+    skip = {j for j in range(ncol)
+            if is_note_col(G, K, V, hdr, nrow, j) or is_ratio_col(G, hdr, j)}
+    named = {j for j in range(ncol) if any("금액" in G[i][j].replace(" ", "") for i in range(hdr))}
+    def amount(i, j):
+        if j in skip: return False
+        if K[i][j] == "NUM":
+            return (j in named and V[i][j] != 0) or "," in G[i][j] \
+                or (abs(V[i][j]) >= 1000 and not 1900 <= V[i][j] <= 2100)
+        return K[i][j] == "TEXT" and bool(AMT_IN_TEXT.search(G[i][j]))
+    rows = [i for i in range(lo, hi) if any(amount(i, j) for j in range(ncol))]
+    if not rows: return None, []
+    label = {i: next((G[i][j] for j in range(ncol) if G[i][j]), "") for i in range(lo, hi)}
+    total_rows = [i for i in range(max(hdr, lo), hi) if is_total_label(label[i])]
+    if not results:
+        if total_rows or any(is_total_label(G[i][j]) for i in range(hdr) for j in range(ncol)):
+            return "합계가 있으나 구성 금액을 확정하지 못함", []
+        # 도구가 합계로 읽지 못한 합계 표기 — '합계가 없다'고 적으면 거짓이다.
+        cells = [label[i] for i in range(lo, hi)] + [G[i][j] for i in range(hdr) for j in range(ncol)]
+        if any(re.search(r"합계|총계|소계|^계$", FOOTNOTED.sub("", norm(c).replace(" ", ""))) for c in cells):
+            return "합계로 보이는 표기가 있으나 도구가 합계로 인식하지 못함", []
+        return "인식된 합계 행·열이 없어 산술검사를 하지 않음", []
+    done = {r.get("row") for r in results}
+    cols = {(r.get("row"), r.get("col")) for r in results if r["kind"] == "A1"}
+    missed = []
+    for i in total_rows:
+        if i not in rows: continue
+        if i not in done:
+            missed.append((i, None, label[i], "합계 행이지만 구성 금액을 확정하지 못함"))
+        elif any(r == i for r, _ in cols):
+            missed += [(i, j, label[i], "합계 행의 이 금액 열은 검사하지 못함")
+                       for j in range(ncol) if amount(i, j) and (i, j) not in cols]
+    return None, missed
+
 def absorb_subtotal(vals):
     """성분 값 배열에서 '앞 연속 구간의 합 = 그 다음 성분'인 중간 소계의 위치를 찾는다.
 
@@ -477,7 +524,8 @@ SKIP_REASON_TEXT = {
     "SUMMARY_FINANCIALS": "자산·부채·자본 열이 함께 있는 요약 표라 가로 합계가 성립하지 않습니다",
     "PCT_ROW":            "비율(%) 행이라 가로 합계가 무의미합니다",
     "DUAL_BREAKDOWN":     "같은 총액을 두 관점으로 분해한 표라 소계를 합산하면 이중계상됩니다",
-    "A3_SPLIT_INCOMPLETE":"페이지 분할로 하위 항목이 잘려 합계를 검증할 수 없습니다",
+    "A3_LAST_ROW":        "표의 마지막 행이고 아래에 하위 항목이 없어 합계를 검증할 수 없습니다",
+    "A3_SPLIT_INCOMPLETE":"표가 하위 항목 없는 소계에서 끝나 구성 항목이 모두 있는지 확인할 수 없습니다",
     "A3_TOO_FEW_PARTS":   "하위 항목이 2개 미만이라 합계를 검증할 수 없습니다",
     "SIGN_CONVENTION":    "소계와 성분의 부호 규약이 달라 검증하지 못했습니다",
     "REF_NOT_FOUND":      "주석에서 동일 금액을 찾지 못했습니다",

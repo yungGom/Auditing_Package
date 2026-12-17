@@ -134,8 +134,118 @@ def ends_open(tb):
     except Exception:
         return False
 
+def unit_names(text):
+    """단위 원문 → 이름 집합. '천 원'과 '천원', '천원, %'와 '천원'은 같은 단위로 본다."""
+    return {u for u in re.split(r"[,/·및]", re.sub(r"\s", "", text or "")) if u}
+
+def load_tables(pdf):
+    """전 페이지 표를 한 번에 읽고, 페이지를 넘어 이어지는 표를 사슬로 묶는다.
+
+    → (페이지별 표 목록, {(page,table): 조각}, 사슬 목록). 조각의 off는 사슬 전체 격자에서
+    그 조각이 시작하는 행이다. 판정은 사슬이 끝까지 모인 뒤 한 번만 한다 — 쪽마다 따로
+    판정하면 ① 앞쪽 행이 두 번 집계되고 ② 세 쪽 이상 이어진 표는 첫 쪽 금액이 빠져
+    맞는 합계가 차이로 나온다.
+    열수만 같은 남의 표를 잇지 않도록, 주석이 바뀌거나 단위가 달라지면 사슬을 끊는다.
+
+    idoff는 마크 id의 행 번호에만 쓰는 시작 행이다(열수가 같은 직전 조각의 행 수).
+    저장된 회계사 판단이 id로 되붙으므로 사슬 길이와 무관하게 종전 값을 유지한다."""
+    tobjs_by={}; seg={}; chains=[]; prev=None
+    starts=refmap.note_starts(pdf)
+    for pi,page in enumerate(pdf.pages,1):
+        tobjs=page.find_tables(); tobjs_by[pi]=tobjs
+        if not tobjs: prev=None; continue
+        st=stmt_type(page.extract_text() or "")
+        words=page.extract_words()
+        units=sorted((ln["top"], m.group(1)) for ln in page.extract_text_lines()
+                     for m in core.UNIT.finditer(ln["text"]))
+        for ti,t in enumerate(tobjs,1):
+            data=t.extract() or []
+            why=None; ch=None; idoff=0
+            here=refmap.note_at(starts,pi,t.bbox[1])
+            # 이 지면의 표 위에 실제로 인쇄된 단위만 본다. 승계된 단위는 앞쪽 표의 머리글이나
+            # 표 아래 줄에서 온 것일 수 있어, 그것으로 끊으면 이어진 표의 합계가 거짓 차이가 된다.
+            printed=unit_names(next((u for top,u in reversed(units) if top<t.bbox[1]), None))
+            if ti==1 and prev is not None and data:
+                try:
+                    _,_,_,h0,nc0,_,_=grid_info(data)
+                    if h0==0 and nc0==prev["ncol"]:
+                        idoff=prev["n"]
+                        if here!=prev["here"]: pass                # 주석 제목이 사이에 있다 — 분할 의심도 아니다
+                        elif printed and prev["units"] and not printed & prev["units"]:
+                            why="단위 다름"
+                        elif st and prev["chain"]["st"] and st!=prev["chain"]["st"]:
+                            why="재무제표 유형 다름"
+                        else: ch=prev["chain"]
+                    elif h0!=0: why=f"헤더 반복(h0={h0})"
+                    else: why=f"열수 불일치 {prev['ncol']}→{nc0}"
+                except Exception: why="grid_info 실패"
+            if ch is None:
+                ch=dict(data=[],x0s=[],segs=[],st=None); chains.append(ch)
+            x0s=[]                                   # 첫 열 라벨 x0 — 들여쓰기 하위항목 판정용
+            for rr in t.rows:
+                bb = rr.cells[0] if rr.cells else None
+                xw = None
+                if bb:
+                    ws_=[w["x0"] for w in words
+                         if bb[0]-1 <= w["x0"] and w["x1"] <= bb[2]+1
+                         and bb[1]-1 <= w["top"] and w["bottom"] <= bb[3]+1]
+                    xw = min(ws_) if ws_ else None
+                x0s.append(xw)
+            s=dict(page=pi,table=ti,off=len(ch["data"]),n=len(data),idoff=idoff,here=here,chain=ch,
+                   why=(why if why and len(data)>=2 and prev["open"] else None),
+                   prev=(prev["page"] if why else None),results=[],untested=None,untested_rows=[])
+            ch["data"]+=data; ch["x0s"]+=x0s; ch["segs"].append(s); ch["st"]=ch["st"] or st
+            seg[(pi,ti)]=s
+        try:
+            _last=tobjs[-1].extract()
+            _ls=seg[(pi,len(tobjs))]
+            prev=dict(chain=_ls["chain"],n=_ls["n"],here=_ls["here"],
+                      units=unit_names(TUNIT.get((pi,len(tobjs)))) | {n for _,u in units for n in unit_names(u)},
+                      ncol=grid_info(_last)[4],
+                      open=ends_open(_last),page=pi)
+        except Exception: prev=None
+    return tobjs_by, seg, chains
+
+def check_chain(ch):
+    """사슬을 판정해 결과를 실제 행이 있는 지면 조각에 나눠 담는다.
+
+    A1·A2는 조각마다 '사슬의 처음부터 그 조각까지'로 판정하고 그 조각의 행만 채택한다.
+    사슬 전체를 한 번에 판정하면 뒤쪽 지면의 제외 문구·외화 병기·열린 구간이 이미 끝난
+    앞쪽 판정을 바꾼다(틀린 OK·거짓 DIFF·DIFF 소실 재현 — test_reliability.ChainIsolation).
+    A3·A5는 구성 항목이 다음 쪽에 있으므로 사슬 전체로 판정한다."""
+    rs=[]
+    for k,s in enumerate(ch["segs"]):
+        if not s["n"]: continue
+        end=s["off"]+s["n"]
+        if end<2: continue
+        sub=[]
+        got=check_table(ch["data"][:end], x0s=ch["x0s"][:end], sublog=sub,
+                        ctx=(s["page"],s["table"]),
+                        excl_a2=any(mixed_currency(TUNIT.get((q["page"],q["table"])))
+                                    for q in ch["segs"][:k+1]))      # A1·A2 (+구형 A3 제거됨)
+        rs+=[r for r in got if r["kind"] in ("A1","A2") and s["off"]<=r["row"]<end]
+        for e in sub:
+            if s["off"]<=e["row"]<end:
+                e["row"]-=s["off"]; SUBLOG.append(e)
+    data=ch["data"]
+    if len(data)>=2:
+        if "A3" in APPLY.get(ch["st"], ()): rs += foot_hier(data)
+        if "A5" in APPLY.get(ch["st"], ()): rs += foot_a5(data)
+    for r in rs: seg_of(ch,r.get("row"))["results"].append(r)
+    for s in ch["segs"]:
+        if not s["n"]: continue
+        try: s["untested"], s["untested_rows"] = core.untested(data, s["results"], s["off"], s["off"]+s["n"])
+        except Exception: s["untested"] = "표 구조를 읽지 못함"
+
+def seg_of(ch, row):
+    """사슬 기준 행 번호 → 그 행이 인쇄된 조각. 행을 모르면 마지막 조각."""
+    if row is not None:
+        for s in ch["segs"]:
+            if s["off"] <= row < s["off"]+s["n"]: return s
+    return ch["segs"][-1]
+
 _T0 = time.time()
-carry=None
+UNCHECKED=[]                           # 산술검사를 하지 않은 표·합계행 — 판정 집계(stat)와 별개
 STMT_PAGES={}                          # page → 본표 유형 (목차 depth 0 생성용)
 TABLE_LABEL={}                         # (page, table) → 사람이 읽는 표 이름 (없으면 None)
 UNRESOLVED_LABEL=[]                    # 표 이름 추출 실패 — 빈 문자열로 흘리지 않는다
@@ -144,6 +254,8 @@ PREV_CAP=None                          # 직전 표 제목 — 페이지 넘어 
 with pdfplumber.open(PDF) as pdf:
     _HEADS = docmeta.headings(pdf)
     _TITLE, _TITLE_FALLBACK = docmeta.title(pdf)
+    TOBJS, SEGS, CHAINS = load_tables(pdf)
+    for _ch in CHAINS: check_chain(_ch)
     if _TITLE_FALLBACK:
         _TITLE = _base
         if not QUIET:
@@ -153,7 +265,7 @@ with pdfplumber.open(PDF) as pdf:
         txt=page.extract_text() or ""
         unit=find_unit(txt); st=stmt_type(txt)
         if st: STMT_PAGES[pi]=st
-        tobjs=page.find_tables()
+        tobjs=TOBJS[pi]
         _plines = page.extract_text_lines() if tobjs else []
         for _ti,_t in enumerate(tobjs,1):
             _cap = docmeta.table_caption(_plines, _t.bbox)
@@ -168,7 +280,7 @@ with pdfplumber.open(PDF) as pdf:
             TABLE_LABEL[(pi,_ti)] = _cap
         pr_d=prose.check_page(page); pr_f6=prose.check_leading_space(page)
         pr=pr_d+pr_f6; paras=prose.paragraphs(page)
-        if not tobjs and not pr and not paras: carry=None; continue
+        if not tobjs and not pr and not paras: continue
         if not unit: nounit.append(pi)
         for _gi,gp in enumerate([g for g in FCON["F4_다중공백"] if g["page"]==pi]):
             x0,t0,x1,b0 = gp["bbox"]
@@ -194,38 +306,14 @@ with pdfplumber.open(PDF) as pdf:
                 origin="tool", status="pending", note=None)); SEQ+=1
             pros.append([pi, pz["text"], pz["msg"], pz["level"]])
         for ti,t in enumerate(tobjs,1):
-            data=t.extract()
-            if not data or len(data)<2: continue
-            off=0
-            if ti==1 and carry is not None:
-                _why=None
-                try:
-                    _,_,_,h0,nc0,_,_=grid_info(data)
-                    if h0==0 and nc0==carry[1]: off=len(carry[0]); data=carry[0]+data
-                    elif h0!=0: _why=f"헤더 반복(h0={h0})"
-                    else: _why=f"열수 불일치 {carry[1]}→{nc0}"
-                except Exception: _why="grid_info 실패"
-                # 분할 의심: 앞 페이지 마지막 표가 합계행 없이 끝났는데 병합되지 않음.
-                # 참고 정보만 — A/B/C 지표·판정에 영향 없음. 오탐 다수(다음 주석의 새 표).
-                if _why and len(carry)>3 and carry[2]:
-                    SPLIT_SUSPECT.append(dict(prev=carry[3], page=pi, reason=_why, seq=SEQ)); SEQ+=1
-            x0s=[]                                       # 첫 열 라벨 x0 — 들여쓰기 하위항목 판정용
-            pwords = page.extract_words()
-            for rr in t.rows:
-                bb = rr.cells[0] if rr.cells else None
-                xw = None
-                if bb:
-                    ws_=[w["x0"] for w in pwords
-                         if bb[0]-1 <= w["x0"] and w["x1"] <= bb[2]+1
-                         and bb[1]-1 <= w["top"] and w["bottom"] <= bb[3]+1]
-                    xw = min(ws_) if ws_ else None
-                x0s.append(xw)
-            if off: x0s = [None]*off + x0s               # carry 병합 행은 좌표 미상
-            rs = check_table(data, x0s=x0s, sublog=SUBLOG, ctx=(pi,ti),
-                             excl_a2=mixed_currency(TUNIT.get((pi,ti))))  # A1·A2 (+구형 A3 제거됨)
-            rs = [r for r in rs if r["kind"] in ("A1","A2")]
-            if "A3" in APPLY.get(st, ()): rs += foot_hier(data)
-            if "A5" in APPLY.get(st,()):      rs += foot_a5(data)
+            _seg=SEGS[(pi,ti)]
+            if not _seg["n"]: continue
+            # 행 번호(r["row"]·operands)는 사슬 전체 격자 기준, off는 이 지면 조각의 시작 행
+            data=_seg["chain"]["data"]; off=_seg["off"]; rs=_seg["results"]
+            # 분할 의심: 앞 페이지 마지막 표가 합계행 없이 끝났는데 병합되지 않음.
+            # 참고 정보만 — A/B/C 지표·판정에 영향 없음. 오탐 다수(다음 주석의 새 표).
+            if _seg["why"]:
+                SPLIT_SUSPECT.append(dict(prev=_seg["prev"], page=pi, reason=_seg["why"], seq=SEQ)); SEQ+=1
             def cellbox(gi, cj):
                 gi -= off
                 if not (0 <= gi < len(t.rows)): return None
@@ -307,6 +395,7 @@ with pdfplumber.open(PDF) as pdf:
                     x0,t0,x1,b0=bbox
                     _kind = {"OK":"tick","ROUND":"tick","DIFF":"cross"}.get(v, "question")
                     _text = f"{r['calc']-r['disp']:+,.0f}" if v == "DIFF" else None
+                    _idrow = r["row"]-off+_seg["idoff"]
                     _col_for_id = r.get("col")
                     if _col_for_id is None:
                         _a2key = (pi, ti, r.get("row"))
@@ -371,10 +460,10 @@ with pdfplumber.open(PDF) as pdf:
                         _ops.append(dict(label=_olab, value=_otxt, sign=_sg,
                                          bbox=(marksio.bbox4(marksio.box4(*_ob)) if _ob else None)))
                     MARKS.append(dict(
-                        id=marksio.mid(_kind, r["kind"], pi, table=ti, row=r.get("row"), col=_col_for_id),
+                        id=marksio.mid(_kind, r["kind"], pi, table=ti, row=_idrow, col=_col_for_id),
                         seq=SEQ, page=pi, kind=_kind,
                         box=marksio.box4(x0,t0,x1,b0), text=_text,
-                        source=dict(check=r["kind"], table=ti, row=r.get("row"), col=r.get("col"),
+                        source=dict(check=r["kind"], table=ti, row=_idrow, col=r.get("col"),
                                    label=r.get("label")),
                         verdict=v,
                         evidence=dict(disp=r["disp"], calc=r["calc"], diff=_delta, n=r["n"],
@@ -414,11 +503,21 @@ with pdfplumber.open(PDF) as pdf:
                     exc.append([pi,ti,r["kind"],r["label"],unit or "미표기",
                                 r["disp"],r["calc"],r["calc"]-r["disp"],r["n"],"흡수적용",
                                 f"소계흡수: {', '.join(r['absorbed'])}"])
-        try:
-            _last=tobjs[-1].extract()
-            _,_,_,_,ncL,_,_=grid_info(_last)
-            carry=(_last,ncL,ends_open(_last),pi)
-        except Exception: carry=None
+            # 산술검사를 하지 않은 자리를 지면에 남긴다. 검토 항목(marks)이 아니라 그리기
+            # 표시다 — 합계가 없는 정상 표가 대부분이라 판단 대상으로 세면 목록이 묻힌다.
+            _un=[]
+            if _seg["untested"]: _un.append((None, None, "표", _seg["untested"], t.bbox, "? not footed"))
+            for _r,_c,_lab,_w in _seg["untested_rows"]:
+                _ub=cellbox(_r, _c)
+                if _ub: _un.append((_r, _c, _lab, _w, _ub, None))
+            for _r,_c,_lab,_w,_ub,_txt in _un:
+                UNCHECKED.append([pi,ti,"표" if _r is None else "합계행",
+                                  _lab if _r is not None else (TABLE_LABEL.get((pi,ti)) or "표 이름 미확인"),
+                                  TUNIT.get((pi,ti)) or "미표기",_w])
+                MARKS.append(dict(id=marksio.mid("untested","A",pi,table=ti,row=_r,col=_c), seq=SEQ, page=pi,
+                    kind="untested", box=marksio.box4(*_ub), text=_txt,
+                    source=dict(check="A", table=ti, row=_r, col=_c, label=_lab), verdict=None,
+                    evidence=dict(reason=_w), origin="tool", status="pending", note=None)); SEQ+=1
         PAGE_SEQ[pi]=SEQ                 # L2 마크를 이 페이지 뒤에 이어 붙일 때 쓴다
     _NPAGES = pi
     # ── 목차 + 마크 귀속 (판정 이후 후처리 — 판정에 영향 없음) ──
@@ -481,9 +580,11 @@ DOCUMENT = {"title": _TITLE, "title_from_filename": _TITLE_FALLBACK,
             "last_verified_at": RUN_TS,
             "sections": [{k: s[k] for k in ("id","label","page","depth")} for s in SECTIONS],
             # 표 이름을 못 뽑은 표 — 빈 문자열로 흘리지 않고 여기로 표면화한다
-            "unresolved_labels": UNRESOLVED_LABEL}
-MARKS_DOC = marksio.save(MARKS_JSON, PDF, MARKS, SPLIT_SUSPECT, RUN_META, _NPAGES, DOCUMENT)
-renderer.render_all(PDF, MARKS_DOC, OUT_PDF, quiet=QUIET)
+            "unresolved_labels": UNRESOLVED_LABEL,
+            # 산술검사를 하지 않은 표·합계행 수 — counts(검토 항목)와 섞지 않는다
+            "untested": {"tables": sum(1 for u in UNCHECKED if u[2]=="표"),
+                         "total_rows": sum(1 for u in UNCHECKED if u[2]=="합계행")}}
+MARKS_DOC = marksio.build(PDF, MARKS, SPLIT_SUSPECT, RUN_META, _NPAGES, DOCUMENT)
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -504,6 +605,7 @@ for row in ws.iter_rows(min_row=2):
     for cc in row[5:8]: cc.number_format="#,##0"
     if row[9].value=="차이": row[9].fill=PatternFill("solid",fgColor="FFC7CE")
     elif row[9].value=="미검증": row[9].fill=PatternFill("solid",fgColor="FFEB9C")
+sheet("A_미검사",["페이지","표","구분","표 이름·항목","단위","사유"],UNCHECKED,[8,6,10,44,12,40])
 wsb=sheet("B_본표간연계",["번호","검증항목","값1(원)","값2(원)","판정","근거"],
           [[a,b,c_,d_,e,f] for a,b,c_,d_,e,f in B],[8,52,18,18,10,40])
 for row in wsb.iter_rows(min_row=2):
@@ -563,9 +665,14 @@ sheet("요약",["항목","값"],
       [["A 산술검증 총건수",tot],["  OK",stat['OK']],["  단수차이(ROUND)",stat['ROUND']],
        ["분석 상태","제한된 분석: 산술검사 0건" if tot == 0 else "산술검사 수행"],
        ["  차이(DIFF)",stat['DIFF']],["  미검증(SKIP)",stat['SKIP']],
+       ["  미검증 — 부호규약(SIGN)",stat['SIGN']],
        ["  OK 비율",f"{stat['OK']/tot*100:.1f}%" if tot else "-"],
+       ["산술검사를 하지 않은 표(금액 있음)",DOCUMENT["untested"]["tables"]],
+       ["검사하지 못한 합계행",DOCUMENT["untested"]["total_rows"]],
        ["B 연계검증 총건수",len(B)],["  OK",sum(1 for r in B if r[4]=='OK')],
        ["  차이",sum(1 for r in B if r[4]=='차이')],["  미검증",sum(1 for r in B if r[4]=='미검증')],
+       ["C 본표↔주석 레퍼 총건수",len(RLINKS)+len(RUN)],["  성립",len(RLINKS)],
+       ["  미성립",len(RUN)],["  단위 판독 불가로 제외",len(REXCL)],
        ["D 검토완료(/) 문단 수",npara],["D 표기 지적 건수",len(pros)],
        ["허용오차(A7)",TOL],["round_steps(표 단위 스텝)",RSTEPS],
        ["min_won(C 소액 제외, 원)",MINWON],["연결 구조 감지",str(cons)],
@@ -576,12 +683,25 @@ sheet("요약",["항목","값"],
          ", ".join(f"p{s['prev']}→p{s['page']}({s['reason']})" for s in SPLIT_SUSPECT))
         if SPLIT_SUSPECT else "없음"],
        ["범위","표시 수치 상호 정합성 한정. 원장·조서 대사는 별도 절차."]],[30,60])
-wb.save(OUT_XLSX)
+wb.move_sheet("요약", -(len(wb.sheetnames)-1)); wb.active = 0
+for _ws in wb: _ws.sheet_view.tabSelected = (_ws.title == "요약")
+# 세 산출물은 한 묶음이다 — 하나라도 저장하지 못하면 이전 묶음을 그대로 둔다.
+try:
+    renderer.render_all(PDF, MARKS_DOC, OUT_PDF, quiet=QUIET, companions=[
+        (OUT_XLSX, wb.save), (MARKS_JSON, lambda p: marksio.write(p, MARKS_DOC))])
+except (OSError, RuntimeError, ValueError) as _e:
+    _hint = (" 결과 파일(엑셀·PDF)이 열려 있으면 닫고 다시 실행하세요."
+             if isinstance(_e, PermissionError) else "")
+    _left = "".join(f"\n  {n}" for n in getattr(_e, "__notes__", []))
+    print(f"[오류] 결과를 저장하지 못했습니다.{_hint} 이번 분석 결과는 저장되지 않았습니다."
+          f"\n  {_e}{_left}", file=sys.stderr)
+    sys.exit(1)
 if tot == 0:
     print("[안내] 제한된 분석: 산술검사 0건 — 산술 검증 완료를 의미하지 않습니다.")
 if not QUIET:
     ratio = f"{stat['OK']/tot*100:.1f}%" if tot else "-"
     print(f"A 산술 {tot}건 → OK {stat['OK']} ({ratio}) / ROUND {stat['ROUND']} / DIFF {stat['DIFF']} / SKIP {stat['SKIP']} / SIGN {stat['SIGN']}")
+    print(f"산술검사 안 한 표 {DOCUMENT['untested']['tables']}개 · 검사 못 한 합계행 {DOCUMENT['untested']['total_rows']}개 (예외색인 'A_미검사')")
     print(f"B 연계 {len(B)}건 → OK {sum(1 for r in B if r[4]=='OK')} / 차이 {sum(1 for r in B if r[4]=='차이')} / 미검증 {sum(1 for r in B if r[4]=='미검증')}")
     print(f"C 레퍼 → 성립 {len(RLINKS)} / 미성립 {len(RUN)} / 차이 {len(RDIFF)}" +
           (f" · 단위제외 {len(REXCL)}건" if REXCL else ""))

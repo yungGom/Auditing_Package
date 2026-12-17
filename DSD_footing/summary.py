@@ -115,6 +115,11 @@ def draw(c, doc, t, reviewer, reviewed_on, page_no, total_pages):
     if t["removed"]:
         c.setFillColor(GRAY); c.setFont(f, 8.5)
         c.drawString(58, y, f"[안내] '차이 아님/해당없음' {t['removed']}건은 지면에서 제외되어 있습니다"); y -= 13
+    un = d.get("untested") or {}
+    if un.get("tables") or un.get("total_rows"):
+        c.setFillColor(GRAY); c.setFont(f, 8.5)
+        c.drawString(58, y, f"[안내] 산술검사를 하지 않은 표 {un.get('tables', 0)}개, "
+                            f"검사하지 못한 합계행 {un.get('total_rows', 0)}개 - 예외색인 'A_미검사' 참조"); y -= 13
     y -= 4
 
     # ★ 미검토가 남은 상태의 출력을 막지는 않는다(중간 출력이 실무에서 필요하다).
